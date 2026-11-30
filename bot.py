@@ -15,6 +15,7 @@ from db import setup_all_tables
 intents = discord.Intents.default()
 intents.message_content = True
 intents.messages = True
+intents.members = True
 
 bot = commands.Bot(command_prefix="_", intents=intents, help_command=None)
 

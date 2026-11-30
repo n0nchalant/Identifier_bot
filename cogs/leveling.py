@@ -23,13 +23,13 @@ HELP_PAGE = {
     "title": "🤖 Bot Commands",
     "subtitle": "📖 Leveling",
     "fields": [
-        ("_rank [user]",              "🌐 Show your (or another user's) level and XP."),
-        ("_leaderboard",              "🌐 Top 10 users by XP."),
-        ("/addlevelrole level role",  "🔑 Assign a role at a level (slash command)."),
-        ("/removelevelrole level",    "🔑 Remove the role at a level (slash command)."),
-        ("/listlevelroles",           "🔑 List all level → role mappings (slash command)."),
-        ("_setxp @user N",            "🔒 Manually set a user's XP."),
-        ("_resetxp @user",            "🔒 Reset a user's XP to 0."),
+        ("_rank [user]",               "🌐 Show your (or another user's) level and XP."),
+        ("_leaderboard",               "🌐 Top 10 users by XP."),
+        ("/levelrole add level role",  "🔑 Assign a role at a level."),
+        ("/levelrole remove level",    "🔑 Remove the role at a level."),
+        ("/levelrole list",            "🌐 List all level to role mappings."),
+        ("_setxp @user N",             "🔒 Manually set a user's XP."),
+        ("_resetxp @user",             "🔒 Reset a user's XP to 0."),
     ],
 }
 
@@ -190,82 +190,122 @@ class LevelingCog(commands.Cog, name="Leveling"):
         print(f"📊  Loaded {len(self._xp_cache)} XP records into cache")
 
     async def _reload_level_roles(self):
-        """Load level roles for all guilds into cache."""
+        """Load level roles for every guild from the DB.
+        Must not rely on bot.guilds: cog_load runs before the bot connects,
+        so that list is empty at this point.
+        """
+        conn = await get_db()
+        rows = await conn.fetch("SELECT guild_id, level, role_id FROM level_roles")
+        await conn.close()
         self._level_roles.clear()
-        for guild in self.bot.guilds:
-            rows = await db_get_all_level_roles(guild.id)
-            self._level_roles[guild.id] = {row["level"]: row["role_id"] for row in rows}
+        for row in rows:
+            self._level_roles.setdefault(row["guild_id"], {})[row["level"]] = row["role_id"]
+        print(f"🔑  Loaded level roles for {len(self._level_roles)} guild(s)")
 
     def _get_level_roles(self, guild_id: int) -> dict[int, int]:
         return self._level_roles.get(guild_id, {})
 
-    async def _handle_level_up(self, member: discord.Member, old_level: int, new_level: int, channel: discord.TextChannel = None):
-        """Assign new level role, remove old one. Skips if user has a higher role manually."""
+    async def _sync_level_role(self, member: discord.Member, level: int):
+        """Make sure the member holds the correct level role for their level.
+        Returns the role if it was newly assigned, else None.
+        Skips members who hold a level role above their earned level (manually given).
+        """
         level_roles = self._get_level_roles(member.guild.id)
+        if not level_roles:
+            return None
 
-        # Always send level up message in the channel the user last messaged in
+        member_role_ids = {r.id for r in member.roles}
+
+        held_levels = [lvl for lvl, rid in level_roles.items() if rid in member_role_ids]
+        highest_held = max(held_levels) if held_levels else 0
+        if highest_held > level:
+            # A higher level role was given manually: drop any lower level roles
+            lower = [
+                member.guild.get_role(rid)
+                for lvl, rid in level_roles.items()
+                if lvl < highest_held and rid in member_role_ids
+            ]
+            lower = [r for r in lower if r]
+            if lower:
+                try:
+                    await member.remove_roles(*lower, reason="Higher level role present")
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    print(f"⚠️  Could not remove lower level roles from {member}: {e}")
+            return None
+
+        eligible = {lvl: rid for lvl, rid in level_roles.items() if lvl <= level}
+        if not eligible:
+            return None
+
+        target_role_id = eligible[max(eligible)]
+        target_role = member.guild.get_role(target_role_id)
+        if not target_role:
+            print(f"⚠️  Level role {target_role_id} no longer exists in {member.guild.name}")
+            return None
+
+        roles_to_remove = [
+            member.guild.get_role(rid)
+            for rid in level_roles.values()
+            if rid in member_role_ids and rid != target_role_id
+        ]
+        roles_to_remove = [r for r in roles_to_remove if r]
+
+        already_has = target_role_id in member_role_ids
+        if already_has and not roles_to_remove:
+            return None  # nothing to change
+
+        try:
+            if roles_to_remove:
+                await member.remove_roles(*roles_to_remove, reason="Level roles: removing old level role")
+            if not already_has:
+                await member.add_roles(target_role, reason=f"Reached level {level}")
+        except discord.Forbidden:
+            print(
+                f"⚠️  Cannot assign {target_role.name} to {member}: bot needs Manage Roles "
+                f"and its role must be ABOVE the level roles in Server Settings > Roles"
+            )
+            return None
+        except discord.HTTPException as e:
+            print(f"⚠️  Role update failed for {member}: {e}")
+            return None
+
+        return None if already_has else target_role
+
+    async def _handle_level_up(self, member: discord.Member, old_level: int, new_level: int, channel: discord.TextChannel = None):
+        """Announce the level up in the channel the user last messaged in."""
         if channel:
             await channel.send(
                 f"{member.display_name} reached level {new_level}!",
                 allowed_mentions=discord.AllowedMentions.none()
             )
 
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """When a higher level role is added, remove the lower level roles."""
+        if before.roles == after.roles:
+            return
+        if after.guild_permissions.administrator:
+            return
+        level_roles = self._get_level_roles(after.guild.id)
         if not level_roles:
             return
 
-        # Find all level role IDs for this guild
-        all_level_role_ids = set(level_roles.values())
-
-        # Find the highest level role the user currently has
-        member_role_ids = {r.id for r in member.roles}
-        held_level_role_levels = [
-            lvl for lvl, rid in level_roles.items() if rid in member_role_ids
-        ]
-        highest_held = max(held_level_role_levels) if held_level_role_levels else 0
-
-        # Option 2: if user has a manually assigned higher role, skip role changes
-        # but still allow XP to accumulate until they catch up
-        if highest_held > new_level:
+        role_to_level = {rid: lvl for lvl, rid in level_roles.items()}
+        added_ids = {r.id for r in after.roles} - {r.id for r in before.roles}
+        added_levels = [role_to_level[rid] for rid in added_ids if rid in role_to_level]
+        if not added_levels:
             return
 
-        # Find the role to assign for new_level (highest defined role <= new_level)
-        eligible = {lvl: rid for lvl, rid in level_roles.items() if lvl <= new_level}
-        if not eligible:
+        top_added = max(added_levels)
+        lower = [r for r in after.roles if role_to_level.get(r.id, top_added) < top_added]
+        if not lower:
             return
-
-        target_level = max(eligible.keys())
-        target_role_id = eligible[target_level]
-        target_role = member.guild.get_role(target_role_id)
-        if not target_role:
-            return
-
-        # Remove all other level roles
-        roles_to_remove = [
-            member.guild.get_role(rid)
-            for lvl, rid in level_roles.items()
-            if rid in member_role_ids and rid != target_role_id
-        ]
-        roles_to_remove = [r for r in roles_to_remove if r]
-
         try:
-            if roles_to_remove:
-                await member.remove_roles(*roles_to_remove, reason="Level up — removing old level role")
-            if target_role not in member.roles:
-                await member.add_roles(target_role, reason=f"Reached level {target_level}")
+            await after.remove_roles(*lower, reason="Higher level role added")
         except discord.Forbidden:
-            print(f"⚠️  Missing permissions to manage roles for {member}")
-            return
-
-        # Send level up message without pinging
-        # Find a suitable channel — system channel or first text channel
-        channel = member.guild.system_channel
-        if not channel:
-            channel = next((c for c in member.guild.text_channels if c.permissions_for(member.guild.me).send_messages), None)
-        if channel:
-            await channel.send(
-                f"{member.display_name} has been awarded the {target_role.name} role!",
-                allowed_mentions=discord.AllowedMentions.none()
-            )
+            print(f"⚠️  Cannot remove lower level roles from {after}: check Manage Roles and role order")
+        except discord.HTTPException as e:
+            print(f"⚠️  Failed removing lower level roles from {after}: {e}")
 
     async def handle_message(self, message: discord.Message):
         if not message.guild:
@@ -300,6 +340,14 @@ class LevelingCog(commands.Cog, name="Leveling"):
 
         if new_level > old_level:
             await self._handle_level_up(message.author, old_level, new_level, message.channel)
+
+        # Check roles on every XP gain so anyone already past a threshold gets caught up
+        awarded = await self._sync_level_role(message.author, new_level)
+        if awarded:
+            await message.channel.send(
+                f"{message.author.display_name} has been awarded the {awarded.name} role!",
+                allowed_mentions=discord.AllowedMentions.none()
+            )
 
     # ── Commands ──────────────────────────────
 
